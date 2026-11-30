@@ -1,0 +1,923 @@
+import os
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+# CPU Scheduling Simulator (interactive GUI)
+# Compares FCFS, SJF, SRTF, and Round Robin.
+# Each process has an ID, arrival time, and burst time.
+
+
+# ---------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------
+
+def merge_segments(segments):
+    merged = []
+    for pid, start, end in segments:
+        if merged and merged[-1][0] == pid and merged[-1][2] == start:
+            merged[-1] = (pid, merged[-1][1], end)
+        else:
+            merged.append((pid, start, end))
+    return merged
+
+
+def add_idle_segments(gantt):
+    if not gantt:
+        return []
+    complete = []
+    current_time = 0
+    for pid, start, end in gantt:
+        if start > current_time:
+            complete.append(("IDLE", current_time, start))
+        complete.append((pid, start, end))
+        current_time = end
+    return complete
+
+
+def build_rows(processes, completion, first_start):
+    rows = []
+    for p in processes:
+        pid, arrival, burst = p["pid"], p["at"], p["bt"]
+        ct = completion[pid]
+        tat = ct - arrival
+        wt = tat - burst
+        rt = first_start[pid] - arrival
+        rows.append((pid, arrival, burst, ct, tat, wt, rt))
+    return rows
+
+
+def calculate_averages(rows):
+    n = len(rows)
+    return (
+        sum(r[5] for r in rows) / n,
+        sum(r[4] for r in rows) / n,
+        sum(r[6] for r in rows) / n,
+    )
+
+
+# ---------------------------------------------------------------
+# Scheduling algorithms (unchanged logic)
+# ---------------------------------------------------------------
+
+def fcfs(processes):
+    order = sorted(processes, key=lambda p: (p["at"], p["idx"]))
+    time, gantt, completion, first_start = 0, [], {}, {}
+    for p in order:
+        if time < p["at"]:
+            time = p["at"]
+        start = time
+        time += p["bt"]
+        gantt.append((p["pid"], start, time))
+        first_start[p["pid"]] = start
+        completion[p["pid"]] = time
+    return gantt, build_rows(processes, completion, first_start), []
+
+
+def sjf(processes):
+    remaining = list(processes)
+    time, gantt, completion, first_start = 0, [], {}, {}
+    while remaining:
+        available = [p for p in remaining if p["at"] <= time]
+        if not available:
+            time = min(p["at"] for p in remaining)
+            continue
+        p = min(available, key=lambda p: (p["bt"], p["at"], p["idx"]))
+        remaining.remove(p)
+        start = time
+        time += p["bt"]
+        gantt.append((p["pid"], start, time))
+        first_start[p["pid"]] = start
+        completion[p["pid"]] = time
+    return gantt, build_rows(processes, completion, first_start), []
+
+
+def srtf(processes):
+    remaining_burst = {p["pid"]: p["bt"] for p in processes}
+    time, completed = 0, 0
+    gantt, completion, first_start = [], {}, {}
+    while completed < len(processes):
+        available = [
+            p for p in processes
+            if p["at"] <= time and remaining_burst[p["pid"]] > 0
+        ]
+        if not available:
+            nxt = min(p["at"] for p in processes if remaining_burst[p["pid"]] > 0)
+            time = max(time, nxt)
+            continue
+        p = min(
+            available,
+            key=lambda p: (remaining_burst[p["pid"]], p["at"], p["idx"]),
+        )
+        pid = p["pid"]
+        first_start.setdefault(pid, time)
+        gantt.append((pid, time, time + 1))
+        remaining_burst[pid] -= 1
+        time += 1
+        if remaining_burst[pid] == 0:
+            completion[pid] = time
+            completed += 1
+    gantt = merge_segments(gantt)
+    return gantt, build_rows(processes, completion, first_start), []
+
+
+def round_robin(processes, quantum):
+    order = sorted(processes, key=lambda p: (p["at"], p["idx"]))
+    remaining_burst = {p["pid"]: p["bt"] for p in processes}
+    ready_queue, next_process, time, completed = [], 0, 0, 0
+    gantt, trace, completion, first_start = [], [], {}, {}
+
+    def add_arrivals():
+        nonlocal next_process
+        while next_process < len(order) and order[next_process]["at"] <= time:
+            ready_queue.append(order[next_process])
+            next_process += 1
+
+    add_arrivals()
+    while completed < len(processes):
+        if not ready_queue:
+            time = order[next_process]["at"]
+            add_arrivals()
+            continue
+        p = ready_queue.pop(0)
+        pid = p["pid"]
+        first_start.setdefault(pid, time)
+        run_time = min(quantum, remaining_burst[pid])
+        start = time
+        time += run_time
+        remaining_burst[pid] -= run_time
+        gantt.append((pid, start, time))
+        trace.append((start, time, pid, run_time, remaining_burst[pid]))
+        add_arrivals()
+        if remaining_burst[pid] > 0:
+            ready_queue.append(p)
+        else:
+            completion[pid] = time
+            completed += 1
+    return gantt, build_rows(processes, completion, first_start), trace
+
+
+# ---------------------------------------------------------------
+# GUI constants and helpers
+# ---------------------------------------------------------------
+
+BG = "#dddbd2"
+ACCENT = "#9a9077"
+IDLE_COLOR = "#f5eec7"
+MARKER_COLOR = "#7d5a38"
+PALETTE = [
+    "#3b6fd4", "#e0694a", "#2e9e6b", "#c9893a", "#8a5cc4", "#d1527f",
+    "#3a9db5", "#7d8c2f", "#a85a3a", "#5470a0", "#c4a22e", "#4a8f8f",
+]
+SAMPLE = [(0, 5), (1, 3), (2, 8), (3, 6)]
+MAX_PROCESSES = 30
+MAX_CHIPS = 14
+
+
+def lighten(hex_color, factor=0.25):
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return "#%02x%02x%02x" % tuple(int(c + (255 - c) * factor) for c in (r, g, b))
+
+
+class Tooltip:
+    # Small dark popup that follows the mouse.
+    def __init__(self, widget):
+        self.widget = widget
+        self.tip = None
+
+    def show(self, text, x, y):
+        if self.tip is None:
+            self.tip = tk.Toplevel(self.widget)
+            self.tip.wm_overrideredirect(True)
+            self.label = tk.Label(self.tip, bg="#222", fg="white",
+                                  font=("Segoe UI", 9), padx=8, pady=5,
+                                  justify="left")
+            self.label.pack()
+        self.label.config(text=text)
+        self.tip.wm_geometry(f"+{x + 14}+{y + 14}")
+
+    def hide(self):
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
+
+
+def grow_on_hover(button, normal_style, hover_style):
+    # Swap to a bigger style while the cursor is touching the button.
+    button.bind("<Enter>", lambda e: button.configure(style=hover_style))
+    button.bind("<Leave>", lambda e: button.configure(style=normal_style))
+
+
+def enable_row_hover(tree):
+    # Highlight the table row under the mouse (keeps the row's own tags).
+    tree.tag_configure("hover", background="#e6edfb")
+    state = {"row": None, "orig": ()}
+
+    def clear():
+        if state["row"]:
+            try:
+                tree.item(state["row"], tags=state["orig"])
+            except tk.TclError:
+                pass
+            state["row"] = None
+
+    def on_motion(event):
+        row = tree.identify_row(event.y)
+        if row == state["row"]:
+            return
+        clear()
+        if row:
+            tags = tree.item(row, "tags")
+            tags = tuple(tags.split()) if isinstance(tags, str) else tuple(tags)
+            state["orig"] = tags
+            tree.item(row, tags=tags + ("hover",))
+            state["row"] = row
+
+    tree.bind("<Motion>", on_motion)
+    tree.bind("<Leave>", lambda e: clear())
+
+
+def make_chip(parent, text, bg, fg="white", size=10):
+    lbl = tk.Label(parent, text=text, bg=bg, fg=fg,
+                   font=("Segoe UI", size, "bold"), padx=9, pady=2)
+    lbl.pack(side="left", padx=3)
+    return lbl
+
+
+# ---------------------------------------------------------------
+# One results tab: animated Gantt chart + live process status
+# ---------------------------------------------------------------
+
+class AlgoView:
+    LEFT, TOP, H = 20, 26, 44
+
+    def __init__(self, app, notebook, name, gantt, rows, trace, avg):
+        self.app = app
+        self.colors = app.colors
+        self.segments = add_idle_segments(gantt)
+        self.end_time = self.segments[-1][2]
+        self.boundaries = sorted({s[1] for s in self.segments}
+                                 | {s[2] for s in self.segments})
+        self.arrival = {r[0]: r[1] for r in rows}
+        self.completion = {r[0]: r[3] for r in rows}
+        self.order = [r[0] for r in sorted(rows, key=lambda r: r[1])]
+        self.unit = max(26, min(60, 900 // max(self.end_time, 1)))
+        self.width = self.LEFT * 2 + self.end_time * self.unit
+
+        self.items = {}
+        self.drawn_ticks = set()
+        self.marker_x = None
+        self.marker_text = None
+        self.last_key = None
+
+        # ----- layout -----
+        self.tab = ttk.Frame(notebook, padding=10)
+        notebook.add(self.tab, text=name.split(" (")[0])
+
+        ttk.Label(self.tab, text=f"{name} — Gantt Chart",
+                  font=("Segoe UI", 12, "bold")).pack(anchor="w")
+
+        status = ttk.Frame(self.tab)
+        status.pack(fill="x", pady=(6, 6))
+        self.run_chips = self._status_row(status, "Running:", 0)
+        self.ready_chips = self._status_row(status, "Ready queue:", 1)
+        self.done_chips = self._status_row(status, "Finished:", 2)
+
+        frame = ttk.Frame(self.tab)
+        frame.pack(fill="x")
+        height = self.TOP + self.H + 34
+        self.canvas = tk.Canvas(frame, height=height, bg="white",
+                                highlightthickness=1,
+                                highlightbackground="#d0d5dd",
+                                scrollregion=(0, 0, self.width, height))
+        xs = ttk.Scrollbar(frame, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(xscrollcommand=xs.set)
+        self.canvas.pack(fill="x")
+        xs.pack(fill="x")
+        self.tip = Tooltip(self.canvas)
+
+        bottom = ttk.Frame(self.tab)
+        bottom.pack(fill="both", expand=True, pady=(12, 0))
+
+        left = ttk.Frame(bottom)
+        left.pack(side="left", fill="y")
+        ttk.Label(left, text="Process Table",
+                  font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 4))
+        cols = ("PID", "AT", "BT", "CT", "TAT", "WT", "RT")
+        tree = ttk.Treeview(left, columns=cols, show="headings",
+                            height=min(len(rows), 6))
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=62, anchor="center")
+        for r in rows:
+            tree.insert("", "end", values=r)
+        enable_row_hover(tree)
+        tree.pack()
+        ttk.Label(
+            left,
+            text=f"Avg WT: {avg[0]:.2f}    Avg TAT: {avg[1]:.2f}    Avg RT: {avg[2]:.2f}",
+            font=("Segoe UI", 10, "bold"), foreground=ACCENT
+        ).pack(anchor="w", pady=8)
+
+        if trace:
+            right = ttk.Frame(bottom)
+            right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+            ttk.Label(right, text="Round Robin Trace",
+                      font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 4))
+            box = tk.Text(right, height=8, font=("Consolas", 10), relief="flat",
+                          bg="white", wrap="none")
+            for start, end, pid, ran, remaining in trace:
+                status_text = ("finished" if remaining == 0
+                               else f"remaining burst = {remaining}")
+                box.insert("end", f"t={start}-{end}: {pid} ran {ran} unit(s) -> {status_text}\n")
+            box.config(state="disabled")
+            box.pack(fill="both", expand=True)
+
+        self.reset()
+
+    # ----- status panel -----
+
+    def _status_row(self, parent, label, row):
+        ttk.Label(parent, text=label, width=12,
+                  font=("Segoe UI", 10, "bold")).grid(row=row, column=0, sticky="w")
+        holder = ttk.Frame(parent)
+        holder.grid(row=row, column=1, sticky="w", pady=2)
+        return holder
+
+    def _fill(self, holder, pids, style):
+        if not pids:
+            ttk.Label(holder, text="empty", style="Hint.TLabel").pack(side="left", padx=3)
+            return
+        for pid in pids[:MAX_CHIPS]:
+            base = self.colors[pid]
+            if style == "done":
+                make_chip(holder, f"✓ {pid}", lighten(base, 0.65), fg="#444")
+            else:
+                make_chip(holder, pid, base)
+        if len(pids) > MAX_CHIPS:
+            ttk.Label(holder, text=f"+{len(pids) - MAX_CHIPS} more").pack(side="left", padx=3)
+
+    def _render_status(self, running, ready, done, t):
+        for holder in (self.run_chips, self.ready_chips, self.done_chips):
+            for w in holder.winfo_children():
+                w.destroy()
+        if running is None:
+            make_chip(self.run_chips, "All done ✓", "#2e9e6b", size=11)
+        elif running == "IDLE":
+            make_chip(self.run_chips, "IDLE — waiting for a process to arrive",
+                      IDLE_COLOR, fg="#333")
+        else:
+            make_chip(self.run_chips, running, self.colors[running], size=12)
+        self._fill(self.ready_chips, ready, "ready")
+        self._fill(self.done_chips, done, "done")
+
+    # ----- animation -----
+
+    def reset(self):
+        self.canvas.delete("all")
+        self.canvas.config(cursor="")
+        self.tip.hide()
+        self.items = {}
+        self.drawn_ticks = set()
+        self.marker_x = None
+        self.last_key = None
+        self.canvas.xview_moveto(0)
+        self.update(0)
+
+    def update(self, t):
+        t = min(t, self.end_time)
+
+        running = None
+        for pid, s, e in self.segments:
+            if s <= t < e:
+                running = pid
+                break
+        ready = [p for p in self.order
+                 if self.arrival[p] <= t and self.completion[p] > t and p != running]
+        done = [p for p in self.order if self.completion[p] <= t]
+        key = (running, tuple(ready), tuple(done))
+        if key != self.last_key:
+            self.last_key = key
+            self._render_status(running, ready, done, t)
+
+        self._update_gantt(t)
+
+    def _update_gantt(self, t):
+        left, top, h, unit = self.LEFT, self.TOP, self.H, self.unit
+        c = self.canvas
+
+        for i, (pid, s, e) in enumerate(self.segments):
+            if t <= s:
+                break
+            x1 = left + s * unit
+            x2 = left + min(e, t) * unit
+            if i not in self.items:
+                color = IDLE_COLOR if pid == "IDLE" else self.colors[pid]
+                rect = c.create_rectangle(x1, top, x2, top + h, fill=color,
+                                          outline="white", width=2)
+                label = c.create_text((x1 + x2) / 2, top + h / 2, text=pid,
+                                      fill="black" if pid == "IDLE" else "white",
+                                      font=("Segoe UI", 10, "bold"))
+                text = f"{pid}\nStart: {s}\nEnd: {e}\nDuration: {e - s}"
+                for item in (rect, label):
+                    c.tag_bind(item, "<Enter>",
+                               lambda ev, r=rect, col=color, tx=text: self._enter(ev, r, col, tx))
+                    c.tag_bind(item, "<Motion>",
+                               lambda ev, tx=text: self.tip.show(tx, ev.x_root, ev.y_root))
+                    c.tag_bind(item, "<Leave>",
+                               lambda ev, r=rect, col=color: self._leave(r, col))
+                self.items[i] = (rect, label)
+            else:
+                rect, label = self.items[i]
+                c.coords(rect, x1, top, x2, top + h)
+                c.coords(label, (x1 + x2) / 2, top + h / 2)
+            c.itemconfig(self.items[i][1], state="normal" if x2 - x1 >= 20 else "hidden")
+
+        for b in self.boundaries:
+            if b <= t and b not in self.drawn_ticks:
+                x = left + b * unit
+                c.create_line(x, top + h, x, top + h + 6, fill="#555")
+                c.create_text(x, top + h + 16, text=str(b), font=("Segoe UI", 9))
+                self.drawn_ticks.add(b)
+
+        # "now" marker
+        x = left + t * unit
+        if self.marker_x is None:
+            c.create_line(x, top - 8, x, top + h + 8, fill=MARKER_COLOR,
+                          width=2, tags="marker")
+            c.create_oval(x - 4, top - 14, x + 4, top - 6, fill=MARKER_COLOR,
+                          outline="", tags="marker")
+            self.marker_text = c.create_text(x + 8, top - 12, text=f"t={t}",
+                                             anchor="w", fill=MARKER_COLOR,
+                                             font=("Segoe UI", 9, "bold"),
+                                             tags="marker")
+        else:
+            c.move("marker", x - self.marker_x, 0)
+            c.itemconfig(self.marker_text, text=f"t={t}")
+        self.marker_x = x
+        c.tag_raise("marker")
+
+        # keep the marker in view when the chart is wider than the window
+        first, last = c.xview()
+        if self.width > 1 and (x / self.width > last - 0.02 or x / self.width < first):
+            c.xview_moveto(max(0, (x - c.winfo_width() * 0.7) / self.width))
+
+    def _enter(self, event, rect, base, text):
+        self.canvas.itemconfig(rect, fill=lighten(base, 0.3), outline="#333")
+        self.canvas.config(cursor="hand2")
+        self.tip.show(text, event.x_root, event.y_root)
+
+    def _leave(self, rect, base):
+        self.canvas.itemconfig(rect, fill=base, outline="white")
+        self.canvas.config(cursor="")
+        self.tip.hide()
+
+
+# ---------------------------------------------------------------
+# Main application
+# ---------------------------------------------------------------
+
+class SchedulerApp:
+
+    def __init__(self, root):
+        self.root = root
+        root.title("CPU Scheduling Simulator")
+        root.geometry("1280x850")
+        root.minsize(1050, 700)
+        root.configure(bg=BG)
+
+        self.rows = []          # (pid, at_var, bt_var, frame)
+        self.colors = {}
+        self.views = []
+        self.clock = 0
+        self.max_time = 0
+        self.playing = False
+        self.after_id = None
+        self.speed_var = tk.DoubleVar(value=5)
+
+        self._setup_style()
+        self._build_header()
+
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        self._build_input_panel(body)
+        self._build_results_panel(body)
+
+        for at, bt in SAMPLE:
+            self.add_row(at, bt)
+
+    # ---------- styling ----------
+
+    def _setup_style(self):
+        s = ttk.Style()
+        try:
+            s.theme_use("clam")
+        except tk.TclError:
+            pass
+        s.configure(".", background=BG, font=("Segoe UI", 10))
+        s.configure("TFrame", background=BG)
+        s.configure("Card.TLabelframe", background=BG)
+        s.configure("Card.TLabelframe.Label", background=BG,
+                    font=("Segoe UI", 10, "bold"), foreground="#333")
+        s.configure("TLabel", background=BG)
+        s.configure("Hint.TLabel", foreground="#777")
+        s.configure("Accent.TButton", background=ACCENT, foreground="white",
+                    font=("Segoe UI", 11, "bold"), padding=8)
+        s.map("Accent.TButton", background=[("active", "#2f5bb5")])
+        s.map("TButton", background=[("active", "#dbe4f7")])
+        s.configure("Big.TButton", font=("Segoe UI", 11, "bold"), padding=(8, 8))
+        s.map("Big.TButton", background=[("active", "#dbe4f7")])
+        s.configure("Big.Accent.TButton", font=("Segoe UI", 13, "bold"), padding=14)
+        s.map("Big.Accent.TButton", background=[("active", "#2f5bb5")])
+        s.map("TNotebook.Tab", background=[("active", "#dbe4f7")])
+        s.map("TEntry", fieldbackground=[("hover", "#f0f5ff")])
+        s.configure("Treeview", rowheight=26, font=("Segoe UI", 10))
+        s.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+        s.configure("TNotebook.Tab", padding=(14, 6), font=("Segoe UI", 10))
+
+    def _load_image(self, filename):
+        # Looks for the image next to this script. Returns None if missing.
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filename)
+        try:
+            return tk.PhotoImage(file=path)
+        except tk.TclError:
+            return None
+
+    def _build_header(self):
+        # Window/taskbar icon
+        self.icon_img = self._load_image("icon.png")
+        if self.icon_img:
+            self.root.iconphoto(True, self.icon_img)
+
+        bar = tk.Frame(self.root, bg=ACCENT)
+        bar.pack(fill="x")
+
+        # Logo on the left of the header
+        self.logo_img = self._load_image("logo.png")
+        if self.logo_img:
+            tk.Label(bar, image=self.logo_img, bg=ACCENT).pack(
+                side="left", padx=(16, 4), pady=8)
+
+        titles = tk.Frame(bar, bg=ACCENT)
+        titles.pack(side="left", pady=4)
+        tk.Label(titles, text="CPU Scheduling Simulator", bg=ACCENT, fg="white",
+                 font=("Segoe UI", 18, "bold")).pack(anchor="w", padx=12, pady=(6, 0))
+        tk.Label(titles, text="FCFS  •  SJF (non-preemptive)  •  SRTF (preemptive)  •  Round Robin",
+                 bg=ACCENT, fg="#dbe6ff", font=("Segoe UI", 10)).pack(
+            anchor="w", padx=12, pady=(0, 6))
+        tk.Frame(self.root, height=10, bg=BG).pack()
+
+    # ---------- input panel ----------
+
+    def _build_input_panel(self, parent):
+        panel = ttk.Labelframe(parent, text=" Processes ", style="Card.TLabelframe",
+                               padding=10)
+        panel.grid(row=0, column=0, sticky="ns", padx=(0, 12))
+
+        head = ttk.Frame(panel)
+        head.pack(fill="x")
+        for text, w in (("PID", 6), ("Arrival", 9), ("Burst", 9)):
+            ttk.Label(head, text=text, width=w, anchor="center",
+                      font=("Segoe UI", 10, "bold")).pack(side="left", padx=2)
+
+        wrap = ttk.Frame(panel)
+        wrap.pack(fill="both", expand=True, pady=4)
+        canvas = tk.Canvas(wrap, width=250, height=300, bg=BG, highlightthickness=0)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        self.rows_frame = ttk.Frame(canvas)
+        self.rows_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=self.rows_frame, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        btns = ttk.Frame(panel)
+        btns.pack(fill="x", pady=(4, 0))
+        for label, cmd in (("+ Add", self.add_row),
+                           ("– Remove", self.remove_row),
+                           ("Sample", self.load_sample),
+                           ("Clear", self.clear_rows)):
+            b = ttk.Button(btns, text=label, command=cmd)
+            b.pack(side="left", padx=2)
+            grow_on_hover(b, "TButton", "Big.TButton")
+
+        ttk.Separator(panel).pack(fill="x", pady=12)
+
+        q = ttk.Frame(panel)
+        q.pack(fill="x")
+        ttk.Label(q, text="Round Robin quantum:").pack(side="left")
+        self.quantum_var = tk.StringVar(value="2")
+        ttk.Spinbox(q, from_=1, to=100, width=5, textvariable=self.quantum_var,
+                    justify="center").pack(side="left", padx=8)
+
+        run_btn = ttk.Button(panel, text="▶  Run All Algorithms",
+                             style="Accent.TButton", command=self.run_simulation)
+        run_btn.pack(fill="x", pady=(16, 4))
+        grow_on_hover(run_btn, "Accent.TButton", "Big.Accent.TButton")
+        ttk.Label(panel, text="Arrival ≥ 0, Burst > 0 (whole numbers)",
+                  style="Hint.TLabel").pack()
+
+    def add_row(self, at="", bt=""):
+        if len(self.rows) >= MAX_PROCESSES:
+            messagebox.showerror("Input Limit",
+                                 f"Please enter no more than {MAX_PROCESSES} processes.")
+            return
+        pid = f"P{len(self.rows) + 1}"
+        frame = ttk.Frame(self.rows_frame)
+        frame.pack(fill="x", pady=2)
+        ttk.Label(frame, text=pid, width=6, anchor="center").pack(side="left", padx=2)
+        at_var, bt_var = tk.StringVar(value=str(at)), tk.StringVar(value=str(bt))
+        ttk.Entry(frame, textvariable=at_var, width=9, justify="center").pack(side="left", padx=2)
+        ttk.Entry(frame, textvariable=bt_var, width=9, justify="center").pack(side="left", padx=2)
+        self.rows.append((pid, at_var, bt_var, frame))
+
+    def remove_row(self):
+        if self.rows:
+            self.rows.pop()[3].destroy()
+
+    def clear_rows(self):
+        while self.rows:
+            self.remove_row()
+
+    def load_sample(self):
+        self.clear_rows()
+        for at, bt in SAMPLE:
+            self.add_row(at, bt)
+
+    # ---------- results panel + playback controls ----------
+
+    def _build_results_panel(self, parent):
+        right = ttk.Frame(parent)
+        right.grid(row=0, column=1, sticky="nsew")
+
+        controls = ttk.Labelframe(right, text=" Playback ", style="Card.TLabelframe",
+                                  padding=8)
+        controls.pack(fill="x", pady=(0, 8))
+
+        self.play_btn = ttk.Button(controls, text="▶ Play", width=10,
+                                   command=self.toggle_play)
+        self.play_btn.pack(side="left", padx=2)
+        ttk.Button(controls, text="Step ▸", width=8,
+                   command=self.step).pack(side="left", padx=2)
+        ttk.Button(controls, text="↺ Replay", width=9,
+                   command=self.replay).pack(side="left", padx=2)
+        ttk.Button(controls, text="Skip to end ▸▸", width=14,
+                   command=self.skip_to_end).pack(side="left", padx=2)
+
+        ttk.Separator(controls, orient="vertical").pack(side="left", fill="y", padx=12)
+
+        ttk.Label(controls, text="Slow").pack(side="left")
+        ttk.Scale(controls, from_=1, to=10, variable=self.speed_var,
+                  length=140).pack(side="left", padx=6)
+        ttk.Label(controls, text="Fast").pack(side="left")
+
+        self.clock_label = ttk.Label(controls, text="t = 0 / 0",
+                                     font=("Segoe UI", 11, "bold"), foreground=ACCENT)
+        self.clock_label.pack(side="right", padx=8)
+
+        self.notebook = ttk.Notebook(right)
+        self.notebook.pack(fill="both", expand=True)
+        placeholder = ttk.Frame(self.notebook)
+        ttk.Label(placeholder, text="Enter your processes and press  ▶ Run All Algorithms",
+                  style="Hint.TLabel", font=("Segoe UI", 12)).pack(expand=True)
+        self.notebook.add(placeholder, text="Results")
+
+    def toggle_play(self):
+        if not self.views:
+            return
+        if self.playing:
+            self.pause()
+        else:
+            if self.clock >= self.max_time:
+                self.reset_clock()
+            self.play()
+
+    def play(self):
+        self.playing = True
+        self.play_btn.config(text="❚❚ Pause")
+        self._schedule()
+
+    def pause(self):
+        self.playing = False
+        self.play_btn.config(text="▶ Play")
+        if self.after_id is not None:
+            self.root.after_cancel(self.after_id)
+            self.after_id = None
+
+    def _schedule(self):
+        delay = max(60, int(1000 - self.speed_var.get() * 90))
+        self.after_id = self.root.after(delay, self._tick)
+
+    def _tick(self):
+        self.after_id = None
+        if not self.playing:
+            return
+        self.clock = min(self.clock + 1, self.max_time)
+        self.refresh()
+        if self.clock >= self.max_time:
+            self.pause()
+        else:
+            self._schedule()
+
+    def step(self):
+        if not self.views:
+            return
+        self.pause()
+        self.clock = min(self.clock + 1, self.max_time)
+        self.refresh()
+
+    def replay(self):
+        if not self.views:
+            return
+        self.pause()
+        self.reset_clock()
+        self.play()
+
+    def skip_to_end(self):
+        if not self.views:
+            return
+        self.pause()
+        self.clock = self.max_time
+        self.refresh()
+
+    def reset_clock(self):
+        self.clock = 0
+        for v in self.views:
+            v.reset()
+        self.refresh()
+
+    def refresh(self):
+        for v in self.views:
+            v.update(self.clock)
+        self.clock_label.config(text=f"t = {self.clock} / {self.max_time}")
+
+    # ---------- reading input ----------
+
+    def read_processes(self):
+        if not self.rows:
+            messagebox.showerror("Missing Processes", "Add at least one process.")
+            return None
+        processes = []
+        try:
+            for i, (pid, at_var, bt_var, _) in enumerate(self.rows):
+                at, bt = int(at_var.get()), int(bt_var.get())
+                if at < 0 or bt <= 0:
+                    raise ValueError
+                processes.append({"idx": i, "pid": pid, "at": at, "bt": bt})
+        except ValueError:
+            messagebox.showerror(
+                "Invalid Process Data",
+                "Fill in every field using whole numbers.\n"
+                "Arrival Time must be 0 or greater, and Burst Time must be greater than 0.")
+            return None
+        return processes
+
+    # ---------- running ----------
+
+    def run_simulation(self):
+        processes = self.read_processes()
+        if processes is None:
+            return
+        try:
+            quantum = int(self.quantum_var.get())
+            if quantum <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid Time Quantum",
+                                 "Enter a positive whole number for the time quantum.")
+            return
+
+        self.pause()
+        self.colors = {p["pid"]: PALETTE[i % len(PALETTE)] for i, p in enumerate(processes)}
+
+        results = {
+            "FCFS": fcfs(processes),
+            "SJF": sjf(processes),
+            "SRTF": srtf(processes),
+            f"Round Robin (q={quantum})": round_robin(processes, quantum),
+        }
+
+        for tab in self.notebook.tabs():
+            widget = self.root.nametowidget(tab)
+            self.notebook.forget(tab)
+            widget.destroy()
+        self.views = []
+
+        averages = {}
+        for name, (gantt, rows, trace) in results.items():
+            averages[name] = calculate_averages(rows)
+            self.views.append(AlgoView(self, self.notebook, name, gantt, rows,
+                                       trace, averages[name]))
+
+        self._add_comparison_tab(averages)
+        self.notebook.select(0)
+
+        self.max_time = max(v.end_time for v in self.views)
+        self.clock = 0
+        self.refresh()
+        self.play()
+
+    # ---------- comparison tab (winner badges) ----------
+
+    def _add_comparison_tab(self, averages):
+        tab = ttk.Frame(self.notebook, padding=12)
+        self.notebook.add(tab, text="Comparison")
+
+        names = list(averages)
+        metric_labels = ("WT", "TAT", "RT")
+
+        # winners per metric (ties all win)
+        winners = []
+        for i in range(3):
+            best = min(round(averages[n][i], 6) for n in names)
+            winners.append({n for n in names if round(averages[n][i], 6) == best})
+        stars = {n: sum(n in w for w in winners) for n in names}
+        top = max(stars.values())
+        overall = [n for n in names if stars[n] == top]
+
+        ttk.Label(tab, text="Algorithm Comparison",
+                  font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 6))
+
+        cols = ("Algorithm", "Avg WT", "Avg TAT", "Avg RT", "Wins")
+        tree = ttk.Treeview(tab, columns=cols, show="headings", height=len(names))
+        tree.heading("Algorithm", text="Algorithm")
+        tree.column("Algorithm", width=220, anchor="w")
+        for c in cols[1:]:
+            tree.heading(c, text=c)
+            tree.column(c, width=100, anchor="center")
+        tree.tag_configure("best", background="#dff3e6")
+        for n in names:
+            cells = []
+            for i in range(3):
+                v = f"{averages[n][i]:.2f}"
+                cells.append(v + (" ★" if n in winners[i] else ""))
+            wins = "★" * stars[n] if stars[n] else "–"
+            tree.insert("", "end", values=(n, *cells, wins),
+                        tags=("best",) if n in overall else ())
+        enable_row_hover(tree)
+        tree.pack(fill="x")
+
+        ttk.Label(tab, text="★ = lowest (best) value for that metric",
+                  style="Hint.TLabel").pack(anchor="w", pady=(4, 0))
+
+        banner = tk.Frame(tab, bg="#dff3e6", padx=12, pady=8)
+        banner.pack(fill="x", pady=(12, 0))
+        tk.Label(banner, bg="#dff3e6", fg="#1f6b44", font=("Segoe UI", 11, "bold"),
+                 text=f"★ Overall best: {', '.join(overall)}  "
+                      f"({top} of 3 metrics)").pack(anchor="w")
+
+        for label, win in zip(("Lowest Average WT", "Lowest Average TAT",
+                               "Lowest Average RT"), winners):
+            row = ttk.Frame(tab)
+            row.pack(anchor="w", pady=(8, 0))
+            ttk.Label(row, text=f"{label}:", font=("Segoe UI", 10, "bold")).pack(side="left")
+            ttk.Label(row, text="  " + ", ".join(n for n in names if n in win),
+                      foreground=ACCENT, font=("Segoe UI", 10, "bold")).pack(side="left")
+
+        # bar chart of average waiting time
+        ttk.Label(tab, text="Average Waiting Time",
+                  font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(20, 4))
+        chart = tk.Canvas(tab, height=30 * len(names) + 10, bg="white",
+                          highlightthickness=1, highlightbackground="#d0d5dd")
+        chart.pack(fill="x")
+        max_wt = max(v[0] for v in averages.values()) or 1
+        tip = Tooltip(chart)
+
+        def bar_enter(event, rect, base, text):
+            chart.itemconfig(rect, fill=lighten(base, 0.3), outline="#333")
+            chart.config(cursor="hand2")
+            tip.show(text, event.x_root, event.y_root)
+
+        def bar_leave(rect, base):
+            chart.itemconfig(rect, fill=base, outline="")
+            chart.config(cursor="")
+            tip.hide()
+
+        for i, (name, (wt, tat, rt)) in enumerate(averages.items()):
+            y = 10 + i * 30
+            base = PALETTE[i % len(PALETTE)]
+            chart.create_text(10, y + 10, text=name, anchor="w", font=("Segoe UI", 9))
+            bar_w = (wt / max_wt) * 420
+            rect = chart.create_rectangle(190, y, 190 + max(bar_w, 2), y + 20,
+                                          fill=base, outline="")
+            star = " ★" if name in winners[0] else ""
+            chart.create_text(190 + bar_w + 8, y + 10, text=f"{wt:.2f}{star}",
+                              anchor="w", font=("Segoe UI", 9, "bold"))
+            text = (f"{name}\nAvg WT: {wt:.2f}\nAvg TAT: {tat:.2f}\n"
+                    f"Avg RT: {rt:.2f}")
+            chart.tag_bind(rect, "<Enter>",
+                           lambda e, r=rect, c=base, t=text: bar_enter(e, r, c, t))
+            chart.tag_bind(rect, "<Motion>",
+                           lambda e, t=text: tip.show(t, e.x_root, e.y_root))
+            chart.tag_bind(rect, "<Leave>",
+                           lambda e, r=rect, c=base: bar_leave(r, c))
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = SchedulerApp(root)
+    root.mainloop()
